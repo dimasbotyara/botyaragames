@@ -134,6 +134,18 @@ _STRINGS = {
         "en": "Your IP: {}",
         "ru": "Ваш IP: {}",
     },
+    "lan_games_found": {
+        "en": "Games on your network:",
+        "ru": "Игры в вашей сети:",
+    },
+    "lan_searching": {
+        "en": "Searching for games on your network...",
+        "ru": "Поиск игр в вашей сети...",
+    },
+    "manual_connect": {
+        "en": "Or connect manually:",
+        "ru": "Или подключитесь вручную:",
+    },
     "protocol": {
         "en": "Protocol: {}",
         "ru": "Протокол: {}",

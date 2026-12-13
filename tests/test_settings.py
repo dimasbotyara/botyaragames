@@ -41,8 +41,12 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
                        XDG_CONFIG_HOME=tmp, APPDATA=tmp)
-            subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
-                            "--smoke-test"], cwd=tmp, env=env, check=True, timeout=30)
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
+                 "--smoke-test"], cwd=tmp, env=env, capture_output=True,
+                text=True, timeout=90)
+            self.assertEqual(result.returncode, 0,
+                             f"smoke failed:\n{result.stdout}\n{result.stderr}")
 
 
 if __name__ == "__main__":

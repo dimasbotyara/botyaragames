@@ -50,6 +50,7 @@ class ReactionGame(BaseGame):
         self.is_fake = False
         self.fake_sequence = []
         self.fake_index = 0
+        self.fake_end_time = None
 
         # Player input
         self.p1_pressed = False
@@ -155,21 +156,35 @@ class ReactionGame(BaseGame):
         self.circle_scale = 0
         self.circle_target = 0
         self.bot_press_timer = None
+        self.fake_end_time = None
 
         if self.bot:
             self.bot.new_round()
 
-    def _show_signal(self, color, color_name, is_real):
-        """Display a signal (real or fake)."""
+    def _show_signal(self, color, color_name, is_real, duration=None):
+        """Display a signal (real or fake). The host broadcasts it in LAN mode."""
         self.signal_color = color
         self.signal_color_name = color_name
         self.is_fake = not is_real
         self.signal_time = time.time()
+        self.fake_end_time = (self.signal_time + duration) if (
+            not is_real and duration) else None
 
         if is_real:
             self.state = "real_signal"
         else:
             self.state = "fake_signal"
+
+        if self.mode == "network" and self.is_p1:
+            self.send_network_message({
+                "type": "signal",
+                "data": {
+                    "color": list(color),
+                    "color_name": color_name,
+                    "is_real": is_real,
+                    "duration": duration,
+                },
+            })
 
         self.circle_target = 1.0
         self.circle_scale = 0
@@ -191,8 +206,12 @@ class ReactionGame(BaseGame):
             if press_time is not None:
                 self.bot_press_timer = press_time
 
-    def _player_press(self, player):
-        """Handle a player pressing their button."""
+    def _player_press(self, player, reaction_ms=None):
+        """Handle a player pressing their button.
+
+        reaction_ms is the sender-measured reaction time for network play;
+        without it the time is measured against the local signal clock.
+        """
         if self.state == "waiting":
             # Too early!
             if player == 1 and not self.p1_pressed:
@@ -223,7 +242,10 @@ class ReactionGame(BaseGame):
                 self._end_round()
 
         elif self.state == "real_signal":
-            reaction_time = (time.time() - self.signal_time) * 1000  # ms
+            if reaction_ms is not None:
+                reaction_time = reaction_ms
+            else:
+                reaction_time = (time.time() - self.signal_time) * 1000  # ms
 
             if player == 1 and not self.p1_pressed:
                 self.p1_pressed = True
@@ -251,7 +273,13 @@ class ReactionGame(BaseGame):
                         self._round_winner(1, self.p1_time)
             else:
                 if self.p1_pressed and self.p2_pressed:
-                    if self.p1_time <= self.p2_time:
+                    # An early press has no measured time: the on-signal
+                    # player wins that duel.
+                    if self.p2_time is None:
+                        self._round_winner(1, self.p1_time)
+                    elif self.p1_time is None:
+                        self._round_winner(2, self.p2_time)
+                    elif self.p1_time <= self.p2_time:
                         self._round_winner(1, self.p1_time)
                     else:
                         self._round_winner(2, self.p2_time)
@@ -299,6 +327,7 @@ class ReactionGame(BaseGame):
 
     def _round_winner(self, player, reaction_ms):
         """Declare round winner."""
+        reaction_ms = float(reaction_ms or 0)
         if player == 1:
             self.score_p1 += 1
         else:
@@ -433,11 +462,12 @@ class ReactionGame(BaseGame):
                         if self.mode == "local" or self.mode == "bot":
                             self._player_press(1)
                         elif self.mode == "network" and self.is_p1:
-                            self._player_press(1)
+                            ms = ((time.time() - self.signal_time) * 1000
+                                  if self.state == "real_signal" else None)
+                            self._player_press(1, ms)
                             self.send_network_message({
                                 "type": "press",
-                                "data": {"player": 1,
-                                         "time": time.time()},
+                                "data": {"player": 1, "ms": ms},
                             })
 
                     # Player 2: ENTER, arrows, numpad
@@ -448,11 +478,12 @@ class ReactionGame(BaseGame):
                         if self.mode == "local":
                             self._player_press(2)
                         elif self.mode == "network" and not self.is_p1:
-                            self._player_press(2)
+                            ms = ((time.time() - self.signal_time) * 1000
+                                  if self.state == "real_signal" else None)
+                            self._player_press(2, ms)
                             self.send_network_message({
                                 "type": "press",
-                                "data": {"player": 2,
-                                         "time": time.time()},
+                                "data": {"player": 2, "ms": ms},
                             })
 
     # === Update ===
@@ -487,27 +518,30 @@ class ReactionGame(BaseGame):
         elif self.state == "waiting":
             self.state_timer += dt
 
-            # Check for fake signals
-            for fake in self.fake_sequence:
-                if (not fake["shown"] and
-                        self.state_timer >= fake["time"]):
-                    fake["shown"] = True
-                    fake["active"] = True
-                    self._show_signal(fake["color"], fake["color_name"], False)
-                    return
+            # The host drives all signals in LAN mode; the client only reacts.
+            if not (self.mode == "network" and not self.is_p1):
+                # Check for fake signals
+                for fake in self.fake_sequence:
+                    if (not fake["shown"] and
+                            self.state_timer >= fake["time"]):
+                        fake["shown"] = True
+                        fake["active"] = True
+                        self._show_signal(fake["color"], fake["color_name"],
+                                          False, fake["duration"])
+                        return
 
-            # Check fake expiry
-            for fake in self.fake_sequence:
-                if (fake["active"] and
-                        self.state_timer >= fake["time"] + fake["duration"]):
-                    fake["active"] = False
-                    self.state = "waiting"
-                    self.circle_target = 0
-                    self.signal_color = REAL_COLOR
+                # Check fake expiry
+                for fake in self.fake_sequence:
+                    if (fake["active"] and
+                            self.state_timer >= fake["time"] + fake["duration"]):
+                        fake["active"] = False
+                        self.state = "waiting"
+                        self.circle_target = 0
+                        self.signal_color = REAL_COLOR
 
-            # Time for real signal?
-            if self.state_timer >= self.wait_duration:
-                self._show_signal(REAL_COLOR, "green", True)
+                # Time for real signal?
+                if self.state_timer >= self.wait_duration:
+                    self._show_signal(REAL_COLOR, "green", True)
 
             # Bot early press check
             if self.bot and not self.bot.pressed:
@@ -516,12 +550,19 @@ class ReactionGame(BaseGame):
 
         elif self.state == "fake_signal":
             # Check if fake should end
+            fake_ended = False
             for fake in self.fake_sequence:
                 if (fake["active"] and
                         self.state_timer >= fake["time"] + fake["duration"]):
                     fake["active"] = False
-                    self.state = "waiting"
-                    self.circle_target = 0
+                    fake_ended = True
+            # Fakes shown via a network message expire on their own timer.
+            if self.fake_end_time and time.time() >= self.fake_end_time:
+                self.fake_end_time = None
+                fake_ended = True
+            if fake_ended:
+                self.state = "waiting"
+                self.circle_target = 0
 
         elif self.state == "real_signal":
             # Bot press
@@ -531,12 +572,18 @@ class ReactionGame(BaseGame):
                     self.bot.mark_pressed()
                     self._player_press(2)
 
-            # Timeout — if nobody pressed in 3 seconds
+            # Timeout — resolve rounds where nobody (or only one) pressed
             elapsed = time.time() - self.signal_time
-            if elapsed > 3.0 and not self.p1_pressed and not self.p2_pressed:
-                self.round_result_text = get_text("reaction_both_early", self.lang)
-                self.round_result_color = COLORS["text_dark"]
-                self._end_round()
+            if elapsed > 3.0:
+                if self.p1_pressed and not self.p2_pressed and self.p1_time is not None:
+                    self._round_winner(1, self.p1_time)
+                elif self.p2_pressed and not self.p1_pressed and self.p2_time is not None:
+                    self._round_winner(2, self.p2_time)
+                else:
+                    self.round_result_text = get_text("reaction_both_early",
+                                                      self.lang)
+                    self.round_result_color = COLORS["text_dark"]
+                    self._end_round()
 
         elif self.state == "round_result":
             self.result_show_timer -= dt
@@ -564,6 +611,29 @@ class ReactionGame(BaseGame):
         if self.mode == "network":
             self._update_network()
 
+    def _broadcast_state(self):
+        """Host resends the match state and restarts the round after a drop."""
+        if self.network_role != "host":
+            return
+        if self.state != "game_over":
+            self._start_round()
+        self.send_network_message({
+            "type": "sync",
+            "data": {
+                "score_p1": self.score_p1,
+                "score_p2": self.score_p2,
+                "round_num": self.round_num,
+            },
+        })
+
+    def _apply_state(self, data):
+        """Apply a state snapshot from the host (after reconnection)."""
+        self.score_p1 = data.get("score_p1", self.score_p1)
+        self.score_p2 = data.get("score_p2", self.score_p2)
+        if self.state != "game_over":
+            self._start_round()
+            self.round_num = data.get("round_num", self.round_num)
+
     def _update_network(self):
         msgs = self.get_network_messages()
         for msg in msgs:
@@ -571,16 +641,26 @@ class ReactionGame(BaseGame):
                 if msg.msg_type == "press":
                     player = msg.data.get("player")
                     if player:
-                        self._player_press(player)
+                        self._player_press(player, msg.data.get("ms"))
                 elif msg.msg_type == "signal":
                     data = msg.data
                     self._show_signal(
                         tuple(data["color"]),
                         data["color_name"],
                         data["is_real"],
+                        data.get("duration"),
                     )
+                elif msg.msg_type == "sync":
+                    self._apply_state(msg.data)
+                elif msg.msg_type == "sync_request" and self.network_role == "host":
+                    self._broadcast_state()
                 elif msg.msg_type == "restart":
                     self._start_intro()
+        if self.drain_resync():
+            if self.network_role == "host":
+                self._broadcast_state()
+            else:
+                self.send_network_message({"type": "sync_request"})
 
     # === Drawing ===
 
