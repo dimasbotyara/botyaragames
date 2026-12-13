@@ -1,6 +1,10 @@
 # 🕹️ botyaragames
 
-Mini-games hub on Pygame: **Connect Four**, **Pong**, **Reaction** and **Tic-Tac-Toe** in one launcher, with local, bot and LAN modes.
+Mini-games hub on Pygame: **Connect Four**, **Pong**, **Reaction**, **Tic-Tac-Toe**, **Snake** and **Memory** in one launcher, with local, bot and LAN modes.
+
+## Networking
+
+LAN games run over [Socket.IO](https://python-socketio.readthedocs.io/) (WebSocket with automatic polling fallback) on a local TCP port (5555 by default): JSON messages, app-level ping display, automatic reconnection with a 30-second grace window and a full state resync after every reconnect. Hosted games announce themselves with a UDP broadcast beacon (port 5556), so the join screen automatically lists games on your local network — no IP typing needed (manual entry still works as a fallback).
 
 ## Run from source
 

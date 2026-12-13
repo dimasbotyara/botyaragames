@@ -4,3 +4,5 @@ from games import tic_tac_toe  # noqa
 from games import pong          # noqa
 from games import reaction      # noqa
 from games import connect4      # noqa
+from games import snake         # noqa
+from games import memory        # noqa
