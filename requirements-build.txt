@@ -1,2 +1,5 @@
 -r requirements.txt
 pyinstaller==6.11.1
+
+# PyInstaller 6.11 pkg_resources hook expects the pre-71 vendored layout.
+setuptools==70.3.0
