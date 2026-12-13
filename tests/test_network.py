@@ -1,0 +1,151 @@
+"""Integration tests for the Socket.IO network layer and LAN discovery."""
+
+import time
+import unittest
+
+from core.network import (LANBroadcaster, LANBrowser, NetworkMessage, SIOClient,
+                          SIOServer)
+
+TEST_PORT = 5591
+
+
+def wait_until(predicate, timeout=15.0, interval=0.1):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def collect_messages(endpoint, timeout=2.0):
+    """Drain messages from an endpoint for a short window."""
+    collected = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        collected.extend(endpoint.get_messages())
+        time.sleep(0.05)
+    collected.extend(endpoint.get_messages())
+    return collected
+
+
+class NetworkTest(unittest.TestCase):
+    def test_message_roundtrip_and_ping(self):
+        server = SIOServer(port=TEST_PORT)
+        server.start()
+        self.assertIsNone(server.error)
+
+        client = SIOClient()
+        client.connect("127.0.0.1", TEST_PORT)
+        try:
+            self.assertTrue(wait_until(lambda: client.connected))
+            self.assertTrue(wait_until(lambda: server.connected))
+
+            client.send(NetworkMessage("move", {"cell": 4}))
+            msgs = collect_messages(server)
+            self.assertTrue(any(m.msg_type == "move" and m.data["cell"] == 4
+                                for m in msgs if isinstance(m, NetworkMessage)))
+
+            server.send(NetworkMessage("state", {"score": 2}))
+            msgs = collect_messages(client)
+            self.assertTrue(any(m.msg_type == "state" and m.data["score"] == 2
+                                for m in msgs if isinstance(m, NetworkMessage)))
+
+            # App-level ping measures RTT on both sides.
+            self.assertTrue(wait_until(lambda: client.ping_ms > 0))
+            self.assertTrue(wait_until(lambda: server.ping_ms > 0))
+        finally:
+            client.disconnect()
+            server.stop()
+
+        # Graceful client leave is reported to the server.
+        msgs = [m for m in collect_messages(server)
+                if isinstance(m, NetworkMessage) and m.msg_type == "_disconnect"]
+        self.assertTrue(any(m.data.get("reason") == "client_left" for m in msgs))
+
+    def test_reconnect_after_session_drop(self):
+        server = SIOServer(port=TEST_PORT + 1)
+        server.start()
+        client = SIOClient()
+        client.connect("127.0.0.1", TEST_PORT + 1)
+        try:
+            self.assertTrue(wait_until(lambda: client.connected and server.connected))
+
+            # Simulate a network drop: kill the session from the server side.
+            server._sio.disconnect(server._client_sid)
+
+            self.assertTrue(wait_until(lambda: client.reconnecting or
+                                       not client.connected, timeout=5))
+            # Client should restore the session on its own.
+            self.assertTrue(wait_until(lambda: client.connected and server.connected,
+                                       timeout=20))
+
+            msgs = collect_messages(client)
+            self.assertTrue(any(getattr(m, "msg_type", None) == "_reconnect_ack"
+                                for m in msgs))
+            self.assertFalse(client.is_reconnecting())
+
+            # Traffic flows again after the reconnect.
+            client.send(NetworkMessage("move", {"cell": 7}))
+            msgs = collect_messages(server)
+            self.assertTrue(any(getattr(m, "msg_type", None) == "move"
+                                and m.data.get("cell") == 7 for m in msgs))
+        finally:
+            client.disconnect()
+            server.stop()
+
+    def test_server_goodbye_stops_reconnecting(self):
+        server = SIOServer(port=TEST_PORT + 2)
+        server.start()
+        client = SIOClient()
+        client.connect("127.0.0.1", TEST_PORT + 2)
+        try:
+            self.assertTrue(wait_until(lambda: client.connected and server.connected))
+            server.stop()
+            msgs = collect_messages(client, timeout=5)
+            self.assertTrue(any(getattr(m, "msg_type", None) == "_disconnect"
+                                and m.data.get("reason") == "server_closed"
+                                for m in msgs))
+            time.sleep(1.0)
+            self.assertFalse(client.connected)
+            self.assertFalse(client.is_reconnecting())
+        finally:
+            client.disconnect()
+
+    def test_connection_refused_sets_error(self):
+        client = SIOClient()
+        client.connect("127.0.0.1", TEST_PORT + 3)  # nothing listens here
+        try:
+            self.assertTrue(wait_until(lambda: client.error is not None, timeout=15))
+            self.assertFalse(client.connected)
+        finally:
+            client.disconnect()
+
+
+class DiscoveryTest(unittest.TestCase):
+    def test_broadcast_discovery(self):
+        browser = LANBrowser(listen_port=5598)
+        browser.start()
+        broadcaster = LANBroadcaster("snake", game_name="Snake", port=5555,
+                                     broadcast_port=5598,
+                                     broadcast_addr="127.0.0.1")
+        broadcaster.start()
+        try:
+            self.assertTrue(wait_until(lambda: len(browser.get_hosts()) > 0,
+                                       timeout=10))
+            host = browser.get_hosts()[0]
+            self.assertEqual(host["game_id"], "snake")
+            self.assertEqual(host["game_name"], "Snake")
+            self.assertEqual(host["port"], 5555)
+
+            # Expired entries disappear once beacons stop.
+            broadcaster.stop()
+            time.sleep(browser.EXPIRE + 1.5)
+            self.assertEqual(browser.get_hosts(), [])
+        finally:
+            broadcaster.stop()
+            browser.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

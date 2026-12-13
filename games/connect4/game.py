@@ -177,6 +177,35 @@ class Connect4Game(BaseGame):
         if self.mode == "network":
             self.send_network_message({"type": "restart"})
 
+    def _broadcast_state(self):
+        """Host resends the full game state (used after reconnection)."""
+        if self.network_role != "host":
+            return
+        self.send_network_message({
+            "type": "sync",
+            "data": {
+                "board": self.board,
+                "current_player": self.current_player,
+                "game_over": self.game_over,
+                "winner": self.winner,
+            },
+        })
+
+    def _apply_state(self, data):
+        """Apply a full state snapshot from the host."""
+        board = data.get("board")
+        if board:
+            self.board = [list(row) for row in board]
+        self.current_player = data.get("current_player", self.current_player)
+        self.game_over = data.get("game_over", False)
+        self.winner = data.get("winner")
+        self.winning_cells = (get_winning_cells(self.board)
+                              if self.winner else None)
+        self.falling_discs = []
+        self.bot_thinking = False
+        self._update_status()
+        self._build_buttons()
+
     def _update_status(self):
         if self.game_over:
             if self.winner:
@@ -387,6 +416,15 @@ class Connect4Game(BaseGame):
                     elif msg.msg_type == "restart":
                         self._reset_game()
                         self._build_buttons()
+                    elif msg.msg_type == "sync":
+                        self._apply_state(msg.data)
+                    elif msg.msg_type == "sync_request":
+                        self._broadcast_state()
+            if self.drain_resync():
+                if self.network_role == "host":
+                    self._broadcast_state()
+                else:
+                    self.send_network_message({"type": "sync_request"})
 
         for btn in self.buttons:
             btn.update(dt)

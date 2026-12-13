@@ -1,10 +1,35 @@
-"""Network module - TCP and UDP with disconnect handling, ping, reconnect."""
+"""Network module - Socket.IO transport with disconnect handling, ping, reconnect.
 
+Transport is JSON-based Socket.IO (WebSocket with polling fallback) served by
+a threaded Werkzeug WSGI server. A UDP broadcast beacon provides LAN
+auto-discovery of hosted games.
+"""
+
+import json
+import logging
 import socket
 import threading
-import pickle
-import struct
 import time
+
+import socketio
+from werkzeug.serving import make_server
+
+# Ensure PyInstaller collects the threading async driver (WebSocket support
+# is provided by simple_websocket through this module).
+import engineio.async_drivers.threading  # noqa: F401
+
+# Werkzeug logs every HTTP request and noisy errors from dead websocket
+# frames; silence it (bind failures surface as exceptions anyway).
+logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
+
+DEFAULT_PORT = 5555
+DISCOVERY_PORT = 5556
+DISCOVERY_APP = "botyaragames"
+
+# Engine.IO liveness: a dead peer is detected within ~15s and the
+# reconnection machinery kicks in.
+EIO_PING_INTERVAL = 5
+EIO_PING_TIMEOUT = 10
 
 
 def get_local_ip():
@@ -21,29 +46,38 @@ def get_local_ip():
 
 
 class NetworkMessage:
-    """Wrapper for network messages."""
+    """Wrapper for network messages (JSON-serializable)."""
 
     def __init__(self, msg_type, data=None):
         self.msg_type = msg_type
-        self.data = data or {}
+        self.data = data if data is not None else {}
         self.timestamp = time.time()
+
+    def to_payload(self):
+        """Serialize to a JSON-safe dict for the wire."""
+        return {"t": self.msg_type, "d": self.data, "ts": self.timestamp}
+
+    @classmethod
+    def from_payload(cls, payload):
+        """Rebuild from a wire payload; passes unknown payloads through."""
+        if isinstance(payload, dict) and "t" in payload:
+            return cls(payload["t"], payload.get("d") or {})
+        return payload
 
 
 # === Internal message types (not forwarded to game) ===
-_INTERNAL_TYPES = {"_ping", "_pong", "_reconnect", "_reconnect_ack", "_disconnect"}
+_INTERNAL_TYPES = {"_ping", "_pong", "_reconnect", "_reconnect_ack",
+                   "_disconnect", "_reconnecting"}
 
 
-class TCPServer:
-    """TCP server with ping/timeout/reconnect support."""
+class SIOServer:
+    """Socket.IO game server: one client slot, ping, reconnect window."""
 
-    PING_INTERVAL = 2.0        # Send ping every 2s
-    TIMEOUT = 8.0              # Consider disconnected after 8s no response
+    PING_INTERVAL = 2.0        # App-level ping every 2s (RTT measurement)
     RECONNECT_WINDOW = 30.0    # Allow reconnect within 30s
 
-    def __init__(self, port=5555):
+    def __init__(self, port=DEFAULT_PORT):
         self.port = port
-        self.server_socket = None
-        self.client_socket = None
         self.running = False
         self.connected = False
         self.message_queue = []
@@ -55,9 +89,8 @@ class TCPServer:
         self.on_disconnect = None
         self.on_reconnect = None
 
-        # Ping/timeout tracking
+        # Ping tracking
         self.last_ping_sent = 0
-        self.last_pong_received = 0
         self.ping_ms = 0
         self._ping_send_time = 0
 
@@ -65,7 +98,17 @@ class TCPServer:
         self.disconnect_time = None
         self.peer_disconnected = False
         self._accepting_reconnect = False
+        self._client_sid = None
         self._client_addr = None
+        self._ever_had_client = False
+        self._last_activity = 0
+
+        # Transport
+        self._sio = None
+        self._httpd = None
+        self._send_lock = threading.Lock()
+
+    # === Lifecycle ===
 
     def start(self):
         """Start server in background thread."""
@@ -73,63 +116,105 @@ class TCPServer:
         self.error = None
         self.disconnect_time = None
         self.peer_disconnected = False
-        thread = threading.Thread(target=self._server_loop, daemon=True)
-        thread.start()
+        self._accepting_reconnect = False
 
-    def _server_loop(self):
         try:
-            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server_socket.settimeout(1.0)
-            self.server_socket.bind(("0.0.0.0", self.port))
-            self.server_socket.listen(1)
+            self._sio = socketio.Server(
+                async_mode="threading",
+                ping_interval=EIO_PING_INTERVAL,
+                ping_timeout=EIO_PING_TIMEOUT,
+                cors_allowed_origins="*",
+            )
+            self._sio.on("connect", handler=self._on_connect)
+            self._sio.on("disconnect", handler=self._on_disconnect)
+            self._sio.on("message", handler=self._on_message)
 
-            while self.running:
-                try:
-                    client, addr = self.server_socket.accept()
-                    self.client_socket = client
-                    self._client_addr = addr
-                    self.connected = True
-                    self.peer_disconnected = False
-                    self.disconnect_time = None
-                    self.last_pong_received = time.time()
-                    self.last_ping_sent = time.time()
-
-                    if self._accepting_reconnect:
-                        self._accepting_reconnect = False
-                        _send_msg(client, NetworkMessage("_reconnect_ack"))
-                        if self.on_reconnect:
-                            self.on_reconnect(addr)
-                    else:
-                        if self.on_connect:
-                            self.on_connect(addr)
-
-                    self._receive_loop(client)
-
-                    # After receive loop ends — client disconnected
-                    self._handle_client_disconnect()
-
-                except socket.timeout:
-                    # Check if we're waiting for reconnect and it timed out
-                    if (self._accepting_reconnect and self.disconnect_time and
-                            time.time() - self.disconnect_time > self.RECONNECT_WINDOW):
-                        self._accepting_reconnect = False
-                        self.peer_disconnected = True
-                        with self._lock:
-                            self.message_queue.append(
-                                NetworkMessage("_disconnect", {"reason": "reconnect_timeout"})
-                            )
-                    continue
-                except OSError:
-                    break
+            app = socketio.WSGIApp(self._sio)
+            self._httpd = make_server("0.0.0.0", self.port, app, threaded=True)
         except Exception as e:
             self.error = str(e)
-        finally:
-            self.stop()
+            self.running = False
+            return
 
-    def _handle_client_disconnect(self):
-        """Handle when client connection drops."""
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self._ping_loop, daemon=True).start()
+
+    def stop(self):
+        """Stop server and send graceful disconnect to the client."""
+        self.running = False
+        sid = self._client_sid
+        self._client_sid = None  # the resulting disconnect event is expected
+        if sid and self.connected:
+            try:
+                self._emit(sid, NetworkMessage("_disconnect",
+                                               {"reason": "server_closed"}))
+                # Give the write loop a moment to flush the goodbye.
+                time.sleep(0.15)
+            except Exception:
+                pass
         self.connected = False
+        self.peer_disconnected = False
+
+        if self._sio and sid:
+            try:
+                self._sio.disconnect(sid)
+            except Exception:
+                pass
+
+        if self._httpd:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+
+    # === Socket.IO event handlers (run on transport threads) ===
+
+    def _on_connect(self, sid, environ, auth=None):
+        if self._client_sid is not None and sid != self._client_sid:
+            if self.connected and time.time() - self._last_activity < 3 * self.PING_INTERVAL:
+                # Healthy session already in progress: this is a third party.
+                return False
+            # The old session is a zombie (peer reconnected before we noticed
+            # the drop): replace it instead of rejecting the new connection.
+            old_sid = self._client_sid
+            self._client_sid = None
+            try:
+                self._sio.disconnect(old_sid)
+            except Exception:
+                pass
+
+        self._client_sid = sid
+        self._client_addr = (environ.get("REMOTE_ADDR", "?"), 0)
+        self.connected = True
+        self.peer_disconnected = False
+        self.last_ping_sent = time.time()
+        self._last_activity = time.time()
+
+        if self._ever_had_client or self._accepting_reconnect:
+            # A player is coming back after a drop: ack the reconnect.
+            self._accepting_reconnect = False
+            self.disconnect_time = None
+            self._emit(sid, NetworkMessage("_reconnect_ack"))
+            with self._lock:
+                self.message_queue.append(NetworkMessage("_reconnect_ack"))
+            if self.on_reconnect:
+                self.on_reconnect(self._client_addr)
+        else:
+            self._ever_had_client = True
+            if self.on_connect:
+                self.on_connect(self._client_addr)
+
+    def _on_disconnect(self, sid, reason=None):
+        if sid != self._client_sid:
+            return  # Stale session we already replaced
+        self._client_sid = None
+        self.connected = False
+
+        if not self.running:
+            return  # Server is shutting down
+
         self.disconnect_time = time.time()
         self._accepting_reconnect = True
         self.peer_disconnected = True
@@ -140,65 +225,79 @@ class TCPServer:
         with self._lock:
             self.message_queue.append(
                 NetworkMessage("_disconnect", {"reason": "connection_lost",
-                                                "reconnect_possible": True})
+                                               "reconnect_possible": True})
             )
+        threading.Thread(target=self._reconnect_window_loop,
+                         daemon=True).start()
 
-    def _receive_loop(self, sock):
-        sock.settimeout(0.5)
-        while self.running and self.connected:
-            try:
-                data = _recv_msg(sock)
-                if data is None:
-                    self.connected = False
-                    break
+    def _on_message(self, sid, payload):
+        if sid != self._client_sid:
+            return
+        self._last_activity = time.time()
+        msg = NetworkMessage.from_payload(payload)
+        if not isinstance(msg, NetworkMessage):
+            return
 
-                # Handle internal messages
-                if isinstance(data, NetworkMessage):
-                    if data.msg_type == "_pong":
-                        self.last_pong_received = time.time()
-                        self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
-                        continue
-                    elif data.msg_type == "_ping":
-                        # Reply with pong
-                        try:
-                            _send_msg(sock, NetworkMessage("_pong"))
-                        except Exception:
-                            pass
-                        continue
-                    elif data.msg_type == "_disconnect":
-                        self.connected = False
-                        break
+        if msg.msg_type == "_ping":
+            self._emit(sid, NetworkMessage("_pong"))
+            return
+        elif msg.msg_type == "_pong":
+            self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
+            return
+        elif msg.msg_type == "_disconnect":
+            # Graceful goodbye from the client: no reconnect expected.
+            self.connected = False
+            self.peer_disconnected = True
+            self._accepting_reconnect = False
+            self._client_sid = None
+            with self._lock:
+                self.message_queue.append(
+                    NetworkMessage("_disconnect",
+                                   {"reason": msg.data.get("reason", "client_left"),
+                                    "reconnect_possible": False})
+                )
+            return
 
-                self.last_pong_received = time.time()  # Any message counts
+        with self._lock:
+            self.message_queue.append(msg)
+
+    # === Background loops ===
+
+    def _ping_loop(self):
+        while self.running:
+            time.sleep(self.PING_INTERVAL)
+            if self.running and self.connected and self._client_sid:
+                try:
+                    self._ping_send_time = time.time()
+                    self.last_ping_sent = self._ping_send_time
+                    self._emit(self._client_sid, NetworkMessage("_ping"))
+                except Exception:
+                    pass
+
+    def _reconnect_window_loop(self):
+        """Declare the game over if the peer does not return in time."""
+        while self.running and self._accepting_reconnect and not self.connected:
+            if time.time() - self.disconnect_time > self.RECONNECT_WINDOW:
+                self._accepting_reconnect = False
                 with self._lock:
-                    self.message_queue.append(data)
+                    self.message_queue.append(
+                        NetworkMessage("_disconnect",
+                                       {"reason": "reconnect_timeout"})
+                    )
+                return
+            time.sleep(1.0)
 
-            except socket.timeout:
-                # Check if we should send ping
-                now = time.time()
-                if now - self.last_ping_sent >= self.PING_INTERVAL:
-                    try:
-                        self._ping_send_time = now
-                        _send_msg(sock, NetworkMessage("_ping"))
-                        self.last_ping_sent = now
-                    except Exception:
-                        self.connected = False
-                        break
+    # === API used by lobby and games ===
 
-                # Check timeout
-                if now - self.last_pong_received > self.TIMEOUT:
-                    self.connected = False
-                    break
-                continue
-            except Exception:
-                self.connected = False
-                break
+    def _emit(self, sid, msg):
+        with self._send_lock:
+            self._sio.emit("message", msg.to_payload(), to=sid)
 
     def send(self, msg):
-        """Send a message to client."""
-        if self.client_socket and self.connected:
+        """Send a message to the connected client."""
+        if self._sio and self.connected and self._client_sid:
             try:
-                _send_msg(self.client_socket, msg)
+                self._emit(self._client_sid, msg)
             except Exception:
                 self.connected = False
 
@@ -226,39 +325,15 @@ class TCPServer:
             return max(0, remaining)
         return 0
 
-    def stop(self):
-        """Stop server and send graceful disconnect."""
-        self.running = False
-        if self.client_socket and self.connected:
-            try:
-                _send_msg(self.client_socket, NetworkMessage("_disconnect",
-                          {"reason": "server_closed"}))
-            except Exception:
-                pass
-        self.connected = False
-        self.peer_disconnected = False
-        if self.client_socket:
-            try:
-                self.client_socket.close()
-            except Exception:
-                pass
-        if self.server_socket:
-            try:
-                self.server_socket.close()
-            except Exception:
-                pass
 
-
-class TCPClient:
-    """TCP client with reconnect support."""
+class SIOClient:
+    """Socket.IO game client with automatic reconnection."""
 
     PING_INTERVAL = 2.0
-    TIMEOUT = 8.0
     MAX_RECONNECT_ATTEMPTS = 5
     RECONNECT_DELAY = 2.0
 
     def __init__(self):
-        self.socket = None
         self.connected = False
         self.message_queue = []
         self._lock = threading.Lock()
@@ -266,12 +341,10 @@ class TCPClient:
         self.error = None
 
         # Connection info (for reconnect)
-        self._host = None
-        self._port = None
+        self._url = None
 
         # Ping
         self.last_ping_sent = 0
-        self.last_pong_received = 0
         self.ping_ms = 0
         self._ping_send_time = 0
 
@@ -285,109 +358,102 @@ class TCPClient:
         self.on_disconnect = None
         self.on_reconnect = None
 
-    def connect(self, host, port=5555):
+        # Internal. _session_gen isolates events of dropped sessions from
+        # the currently active one.
+        self._sio = None
+        self._session_gen = 0
+        self._send_lock = threading.Lock()
+        self._session_end = threading.Event()
+        self._graceful = False
+        self._ever_connected = False
+
+    # === Lifecycle ===
+
+    def connect(self, host, port=DEFAULT_PORT):
         """Connect to server in background."""
-        self._host = host
-        self._port = port
+        self._url = f"http://{host}:{port}"
         self.running = True
         self.error = None
         self.reconnecting = False
         self.reconnect_attempt = 0
         self.peer_disconnected = False
         self.disconnect_time = None
-        thread = threading.Thread(
-            target=self._connect_thread, args=(host, port), daemon=True
-        )
-        thread.start()
+        self._graceful = False
+        self._ever_connected = False
+        self._session_end.clear()
+        threading.Thread(target=self._main_thread, daemon=True).start()
 
-    def _connect_thread(self, host, port):
+    def disconnect(self):
+        """Graceful disconnect."""
+        self._graceful = True
+        self.running = False
+        if self._sio and self.connected:
+            try:
+                self._emit(NetworkMessage("_disconnect",
+                                          {"reason": "client_left"}))
+            except Exception:
+                pass
+        self.connected = False
+        if self._sio and self._ever_connected:
+            # Give the write loop a moment to flush the goodbye.
+            time.sleep(0.15)
+        self._close_sio()
+        self._session_end.set()
+
+    def _main_thread(self):
+        if not self._open_session(timeout=5):
+            self.error = self.error or "connection failed"
+            return
+
+        threading.Thread(target=self._ping_loop, daemon=True).start()
+
+        # Session life loop: wait for drops, reconnect as needed.
+        while self.running and not self.peer_disconnected:
+            self._session_end.wait()
+            self._session_end.clear()
+            if self.connected:
+                continue  # spurious wake: a session is already alive
+            if not self.running or self._graceful or self.peer_disconnected:
+                return
+            if not self._reconnect_loop():
+                return
+
+    def _open_session(self, timeout=5):
+        self._session_gen += 1
+        gen = self._session_gen
+        self._session_end.clear()
         try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(5.0)
-            self.socket.connect((host, port))
-            self.socket.settimeout(0.5)
+            # ping_interval/ping_timeout are dictated by the server handshake.
+            sio = socketio.Client(reconnection=False)
+            sio.on("connect", handler=lambda: self._on_connect(gen))
+            sio.on("disconnect",
+                   handler=lambda reason=None: self._on_disconnect(gen, reason))
+            sio.on("message",
+                   handler=lambda payload: self._on_message(gen, payload))
+            self._sio = sio
+            sio.connect(self._url, wait_timeout=timeout)
             self.connected = True
-            self.last_pong_received = time.time()
+            self._ever_connected = True
             self.last_ping_sent = time.time()
-            self._receive_loop()
+            return True
         except Exception as e:
             self.error = str(e)
             self.connected = False
+            self._close_sio()
+            return False
 
-        # Connection lost — try reconnect if not graceful
-        if self.running and not self.peer_disconnected:
-            self._attempt_reconnect()
-
-    def _receive_loop(self):
-        while self.running and self.connected:
+    def _close_sio(self):
+        self._session_gen += 1  # invalidate late events of the closed session
+        sio = self._sio
+        self._sio = None
+        if sio is not None:
             try:
-                data = _recv_msg(self.socket)
-                if data is None:
-                    self.connected = False
-                    break
-
-                if isinstance(data, NetworkMessage):
-                    if data.msg_type == "_ping":
-                        try:
-                            _send_msg(self.socket, NetworkMessage("_pong"))
-                        except Exception:
-                            pass
-                        continue
-                    elif data.msg_type == "_pong":
-                        self.last_pong_received = time.time()
-                        self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
-                        continue
-                    elif data.msg_type == "_disconnect":
-                        reason = data.data.get("reason", "unknown")
-                        self.connected = False
-                        self.peer_disconnected = True
-                        self.disconnect_time = time.time()
-                        with self._lock:
-                            self.message_queue.append(
-                                NetworkMessage("_disconnect",
-                                               {"reason": reason,
-                                                "reconnect_possible": False})
-                            )
-                        break
-                    elif data.msg_type == "_reconnect_ack":
-                        self.reconnecting = False
-                        self.reconnect_attempt = 0
-                        if self.on_reconnect:
-                            self.on_reconnect()
-                        with self._lock:
-                            self.message_queue.append(
-                                NetworkMessage("_reconnect_ack")
-                            )
-                        continue
-
-                self.last_pong_received = time.time()
-                with self._lock:
-                    self.message_queue.append(data)
-
-            except socket.timeout:
-                now = time.time()
-                if now - self.last_ping_sent >= self.PING_INTERVAL:
-                    try:
-                        self._ping_send_time = now
-                        _send_msg(self.socket, NetworkMessage("_ping"))
-                        self.last_ping_sent = now
-                    except Exception:
-                        self.connected = False
-                        break
-
-                if now - self.last_pong_received > self.TIMEOUT:
-                    self.connected = False
-                    break
-                continue
+                sio.disconnect()
             except Exception:
-                self.connected = False
-                break
+                pass
 
-    def _attempt_reconnect(self):
-        """Try to reconnect to the server."""
-        if not self.running or self.peer_disconnected:
-            return
-
+    def _reconnect_loop(self):
+        """Try to restore the session. Returns True if reconnected."""
         self.reconnecting = True
         self.disconnect_time = time.time()
 
@@ -401,49 +467,32 @@ class TCPClient:
                                 "reconnect_possible": True})
             )
 
-        while (self.running and self.reconnect_attempt < self.MAX_RECONNECT_ATTEMPTS
-               and not self.peer_disconnected):
-            self.reconnect_attempt += 1
+        attempt = 0
+        while (self.running and not self.peer_disconnected
+               and attempt < self.MAX_RECONNECT_ATTEMPTS):
+            attempt += 1
+            self.reconnect_attempt = attempt
 
             with self._lock:
                 self.message_queue.append(
                     NetworkMessage("_reconnecting",
-                                   {"attempt": self.reconnect_attempt,
+                                   {"attempt": attempt,
                                     "max_attempts": self.MAX_RECONNECT_ATTEMPTS})
                 )
 
             time.sleep(self.RECONNECT_DELAY)
+            if not self.running:
+                return False
 
-            try:
-                if self.socket:
-                    try:
-                        self.socket.close()
-                    except Exception:
-                        pass
-
-                self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self.socket.settimeout(5.0)
-                self.socket.connect((self._host, self._port))
-                self.socket.settimeout(0.5)
-
-                # Send reconnect message
-                _send_msg(self.socket, NetworkMessage("_reconnect"))
-
-                self.connected = True
-                self.last_pong_received = time.time()
-                self.last_ping_sent = time.time()
+            self._close_sio()
+            if self._open_session(timeout=5):
+                self.reconnecting = False
+                self.reconnect_attempt = 0
                 self.disconnect_time = None
-                self.peer_disconnected = False
+                return True
 
-                self._receive_loop()
-                return
-
-            except Exception:
-                continue
-
-        # All attempts failed
         self.reconnecting = False
-        if not self.peer_disconnected:
+        if self.running and not self.peer_disconnected:
             self.peer_disconnected = True
             with self._lock:
                 self.message_queue.append(
@@ -451,11 +500,84 @@ class TCPClient:
                                    {"reason": "reconnect_failed",
                                     "reconnect_possible": False})
                 )
+        return False
+
+    # === Socket.IO event handlers ===
+
+    def _on_connect(self, gen):
+        if gen != self._session_gen:
+            return
+        self.connected = True
+
+    def _on_disconnect(self, gen, reason=None):
+        if gen != self._session_gen:
+            return  # Event of an already replaced session
+        self.connected = False
+        # Wake the session loop: it decides whether to reconnect or exit.
+        self._session_end.set()
+
+    def _on_message(self, gen, payload):
+        if gen != self._session_gen:
+            return
+        msg = NetworkMessage.from_payload(payload)
+        if not isinstance(msg, NetworkMessage):
+            return
+
+        if msg.msg_type == "_ping":
+            try:
+                self._emit(NetworkMessage("_pong"))
+            except Exception:
+                pass
+            return
+        elif msg.msg_type == "_pong":
+            self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
+            return
+        elif msg.msg_type == "_disconnect":
+            reason = msg.data.get("reason", "unknown")
+            if reason == "server_closed":
+                # Server said goodbye: do not try to reconnect.
+                self._graceful = True
+                self.peer_disconnected = True
+            with self._lock:
+                self.message_queue.append(msg)
+            return
+        elif msg.msg_type == "_reconnect_ack":
+            self.reconnecting = False
+            self.reconnect_attempt = 0
+            self.disconnect_time = None
+            self.peer_disconnected = False
+            if self.on_reconnect:
+                self.on_reconnect()
+            with self._lock:
+                self.message_queue.append(msg)
+            return
+
+        with self._lock:
+            self.message_queue.append(msg)
+
+    # === Background loops ===
+
+    def _ping_loop(self):
+        while self.running:
+            time.sleep(self.PING_INTERVAL)
+            if self.running and self.connected:
+                try:
+                    self._ping_send_time = time.time()
+                    self.last_ping_sent = self._ping_send_time
+                    self._emit(NetworkMessage("_ping"))
+                except Exception:
+                    pass
+
+    # === API used by lobby and games ===
+
+    def _emit(self, msg):
+        with self._send_lock:
+            self._sio.emit("message", msg.to_payload())
 
     def send(self, msg):
-        if self.socket and self.connected:
+        if self._sio and self.connected:
             try:
-                _send_msg(self.socket, msg)
+                self._emit(msg)
             except Exception:
                 self.connected = False
 
@@ -471,186 +593,123 @@ class TCPClient:
     def is_reconnecting(self):
         return self.reconnecting
 
-    def disconnect(self):
-        """Graceful disconnect."""
-        if self.socket and self.connected:
-            try:
-                _send_msg(self.socket, NetworkMessage("_disconnect",
-                          {"reason": "client_left"}))
-            except Exception:
-                pass
+
+class LANBroadcaster:
+    """UDP broadcast beacon announcing a hosted game on the LAN."""
+
+    INTERVAL = 1.0
+
+    def __init__(self, game_id, game_name="", port=DEFAULT_PORT,
+                 broadcast_port=DISCOVERY_PORT, broadcast_addr="<broadcast>"):
+        self.game_id = game_id
+        self.game_name = game_name
+        self.port = port
+        self.broadcast_port = broadcast_port
+        self.broadcast_addr = broadcast_addr
         self.running = False
-        self.connected = False
-        if self.socket:
-            try:
-                self.socket.close()
-            except Exception:
-                pass
+        self._socket = None
 
-
-class UDPPeer:
-    """UDP peer for real-time games with timeout detection."""
-
-    TIMEOUT = 5.0
-    PING_INTERVAL = 1.0
-
-    def __init__(self, local_port=5556):
-        self.local_port = local_port
-        self.socket = None
-        self.remote_addr = None
-        self.running = False
-        self.message_queue = []
-        self._lock = threading.Lock()
-        self.error = None
-
-        self.last_received = 0
-        self.peer_disconnected = False
-        self.ping_ms = 0
-        self._ping_send_time = 0
-        self._last_ping_sent = 0
-
-    def start(self, remote_host=None, remote_port=None):
-        """Start UDP peer."""
+    def start(self):
         self.running = True
-        self.error = None
-        self.peer_disconnected = False
-        if remote_host and remote_port:
-            self.remote_addr = (remote_host, remote_port)
         try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.socket.settimeout(0.5)
-            self.socket.bind(("0.0.0.0", self.local_port))
-            self.last_received = time.time()
-            thread = threading.Thread(target=self._receive_loop, daemon=True)
-            thread.start()
-            # Ping thread
-            ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
-            ping_thread.start()
-        except Exception as e:
-            self.error = str(e)
+            self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except Exception:
+            self._socket = None
+            return
+        threading.Thread(target=self._loop, daemon=True).start()
 
-    def _ping_loop(self):
+    def _loop(self):
+        payload = json.dumps({
+            "app": DISCOVERY_APP,
+            "game_id": self.game_id,
+            "game_name": self.game_name,
+            "port": self.port,
+        }).encode("utf-8")
         while self.running:
-            time.sleep(self.PING_INTERVAL)
-            if self.remote_addr:
+            if self._socket:
                 try:
-                    self._ping_send_time = time.time()
-                    self._send_raw(NetworkMessage("_ping"))
-                except Exception:
-                    pass
-
-                # Check timeout
-                if time.time() - self.last_received > self.TIMEOUT:
-                    if not self.peer_disconnected:
-                        self.peer_disconnected = True
-                        with self._lock:
-                            self.message_queue.append(
-                                NetworkMessage("_disconnect",
-                                               {"reason": "timeout"})
-                            )
-
-    def _receive_loop(self):
-        while self.running:
-            try:
-                data, addr = self.socket.recvfrom(65535)
-                msg = pickle.loads(data)
-                self.last_received = time.time()
-
-                if self.remote_addr is None:
-                    self.remote_addr = addr
-
-                # Reset disconnect state on receiving data
-                if self.peer_disconnected:
-                    self.peer_disconnected = False
-                    with self._lock:
-                        self.message_queue.append(
-                            NetworkMessage("_reconnect_ack")
-                        )
-
-                if isinstance(msg, NetworkMessage):
-                    if msg.msg_type == "_ping":
-                        self._send_raw(NetworkMessage("_pong"))
-                        continue
-                    elif msg.msg_type == "_pong":
-                        self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
-                        continue
-                    elif msg.msg_type == "_disconnect":
-                        self.peer_disconnected = True
-
-                with self._lock:
-                    self.message_queue.append(msg)
-            except socket.timeout:
-                continue
-            except Exception:
-                continue
-
-    def _send_raw(self, msg):
-        if self.socket and self.remote_addr:
-            data = pickle.dumps(msg)
-            self.socket.sendto(data, self.remote_addr)
-
-    def send(self, msg):
-        self._send_raw(msg)
-
-    def get_messages(self):
-        with self._lock:
-            msgs = self.message_queue[:]
-            self.message_queue.clear()
-        return msgs
-
-    def is_peer_disconnected(self):
-        return self.peer_disconnected
+                    self._socket.sendto(payload,
+                                       (self.broadcast_addr, self.broadcast_port))
+                except OSError:
+                    pass  # No network right now; try again next tick
+            time.sleep(self.INTERVAL)
 
     def stop(self):
-        if self.remote_addr:
-            try:
-                self._send_raw(NetworkMessage("_disconnect",
-                               {"reason": "peer_left"}))
-            except Exception:
-                pass
         self.running = False
-        if self.socket:
+        if self._socket:
             try:
-                self.socket.close()
+                self._socket.close()
             except Exception:
                 pass
+            self._socket = None
 
 
-# === Shared helpers ===
+class LANBrowser:
+    """Discover hosted games on the LAN via UDP broadcast."""
 
-def _send_msg(sock, msg):
-    """Send a length-prefixed pickled message over TCP."""
-    data = pickle.dumps(msg)
-    length = struct.pack("!I", len(data))
-    sock.sendall(length + data)
+    EXPIRE = 4.0
 
+    def __init__(self, listen_port=DISCOVERY_PORT):
+        self.listen_port = listen_port
+        self.running = False
+        self._socket = None
+        self._lock = threading.Lock()
+        self._hosts = {}
 
-def _recv_msg(sock):
-    """Receive a length-prefixed pickled message over TCP."""
-    raw_len = _recv_all(sock, 4)
-    if raw_len is None:
-        return None
-    length = struct.unpack("!I", raw_len)[0]
-    if length > 10 * 1024 * 1024:  # 10MB safety limit
-        return None
-    data = _recv_all(sock, length)
-    if data is None:
-        return None
-    return pickle.loads(data)
-
-
-def _recv_all(sock, n):
-    """Receive exactly n bytes."""
-    data = b""
-    while len(data) < n:
+    def start(self):
+        self.running = True
         try:
-            packet = sock.recv(n - len(data))
-            if not packet:
-                return None
-            data += packet
-        except socket.timeout:
-            continue
+            self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._socket.settimeout(0.5)
+            self._socket.bind(("", self.listen_port))
         except Exception:
-            return None
-    return data
+            self._socket = None
+            return
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while self.running and self._socket:
+            try:
+                data, addr = self._socket.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if (isinstance(payload, dict) and
+                    payload.get("app") == DISCOVERY_APP and
+                    payload.get("game_id")):
+                ip = addr[0]
+                with self._lock:
+                    self._hosts[ip] = {
+                        "ip": ip,
+                        "port": payload.get("port", DEFAULT_PORT),
+                        "game_id": payload["game_id"],
+                        "game_name": payload.get("game_name", ""),
+                        "last_seen": time.time(),
+                    }
+
+    def get_hosts(self):
+        """Known hosts, newest first, expired entries removed."""
+        now = time.time()
+        with self._lock:
+            expired = [ip for ip, info in self._hosts.items()
+                       if now - info["last_seen"] > self.EXPIRE]
+            for ip in expired:
+                del self._hosts[ip]
+            return sorted(self._hosts.values(),
+                          key=lambda info: info["last_seen"], reverse=True)
+
+    def stop(self):
+        self.running = False
+        if self._socket:
+            try:
+                self._socket.close()
+            except Exception:
+                pass
+            self._socket = None

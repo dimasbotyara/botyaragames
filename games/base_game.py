@@ -29,6 +29,7 @@ class BaseGame(Scene):
         self._reconnect_max = 5
         self._disconnect_buttons = []
         self._disconnect_particles = ParticleSystem()
+        self.need_resync = False
 
     def record_result(self, result):
         """Record game result: 'win', 'loss', 'draw'."""
@@ -123,6 +124,14 @@ class BaseGame(Scene):
         self._reconnect_attempt = 0
         self._disconnect_reason = ""
         self._disconnect_particles.clear()
+        self.need_resync = True
+
+    def drain_resync(self):
+        """Return True once after a reconnection (games resend state)."""
+        if self.need_resync:
+            self.need_resync = False
+            return True
+        return False
 
     def _build_disconnect_buttons(self):
         """Build buttons for disconnect overlay."""

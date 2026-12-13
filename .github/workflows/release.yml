@@ -32,7 +32,7 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements-build.txt
       - run: python -m unittest discover -s tests -v
-      - run: python -m PyInstaller --noconfirm --clean --onedir --name botyaragames --collect-submodules games main.py
+      - run: python -m PyInstaller --noconfirm --clean --onedir --name botyaragames --collect-submodules games --hidden-import engineio.async_drivers.threading --hidden-import simple_websocket main.py
       - name: Smoke test packaged application from another directory
         shell: bash
         run: |
