@@ -21,7 +21,7 @@ jobs:
             name: linux-x86_64
           - os: windows-2022
             name: windows-x86_64
-          - os: macos-14
+          - os: macos-15
             name: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -40,7 +40,7 @@ jobs:
           executable="$GITHUB_WORKSPACE/dist/botyaragames/botyaragames"
           if [[ "$RUNNER_OS" == Windows ]]; then executable="$executable.exe"; fi
           cd "$RUNNER_TEMP"
-          "$executable" --smoke-test
+          output=$("$executable" --smoke-test 2>&1) || { output=${output//$'\n'/%0A}; echo "::error::$output"; exit 1; }
       - name: Archive
         run: python -c "import shutil; shutil.make_archive('botyaragames-${{ matrix.name }}', 'zip', 'dist', 'botyaragames')"
       - uses: actions/upload-artifact@v4
