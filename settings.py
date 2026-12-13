@@ -2,10 +2,33 @@
 
 import json
 import os
-import pygame
+import shutil
+import sys
+from pathlib import Path
 
-SETTINGS_FILE = "botyaragames_settings.json"
-STATS_FILE = "botyaragames_stats.json"
+import pygame
+from platformdirs import user_config_path
+
+CONFIG_DIR = user_config_path("botyaragames", appauthor=False)
+SETTINGS_FILE = CONFIG_DIR / "botyaragames_settings.json"
+STATS_FILE = CONFIG_DIR / "botyaragames_stats.json"
+
+
+def _migrate_legacy_file(destination):
+    """Copy old data beside the script/executable once, without overwriting it."""
+    legacy_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+                  else Path(__file__).resolve().parent)
+    legacy = legacy_dir / destination.name
+    if not destination.exists() and legacy.is_file() and legacy != destination:
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Exclusive creation avoids overwriting a concurrently created file.
+            with legacy.open("rb") as source, destination.open("xb") as target:
+                shutil.copyfileobj(source, target)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            print(f"Could not migrate {legacy}: {exc}", file=sys.stderr)
 
 # Defaults
 DEFAULT_SETTINGS = {
@@ -81,6 +104,7 @@ def get_recommended_resolution():
 
 def load_settings():
     """Load settings from file."""
+    _migrate_legacy_file(SETTINGS_FILE)
     settings = DEFAULT_SETTINGS.copy()
     if os.path.exists(SETTINGS_FILE):
         try:
@@ -99,14 +123,16 @@ def load_settings():
 def save_settings(settings):
     """Save settings to file."""
     try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2, ensure_ascii=False)
-    except IOError:
-        pass
+    except OSError as exc:
+        print(f"Could not save data: {exc}", file=sys.stderr)
 
 
 def load_stats():
     """Load statistics from file."""
+    _migrate_legacy_file(STATS_FILE)
     if os.path.exists(STATS_FILE):
         try:
             with open(STATS_FILE, "r", encoding="utf-8") as f:
@@ -119,7 +145,8 @@ def load_stats():
 def save_stats(stats):
     """Save statistics to file."""
     try:
+        STATS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(STATS_FILE, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
-    except IOError:
-        pass
+    except OSError as exc:
+        print(f"Could not save data: {exc}", file=sys.stderr)
