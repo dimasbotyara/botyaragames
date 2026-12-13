@@ -81,7 +81,7 @@ AVAILABLE_RESOLUTIONS = [
 ]
 
 APP_TITLE = "botyaragames"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 
 def get_recommended_resolution():
