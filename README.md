@@ -1,6 +1,12 @@
 # 🕹️ botyaragames
 
-Mini-games hub on Pygame: **Connect Four**, **Pong**, **Reaction**, **Tic-Tac-Toe**, **Snake** and **Memory** in one launcher, with local, bot and LAN modes.
+Mini-games hub on Pygame: eleven games in one launcher — **Tic-Tac-Toe**, **Pong**, **Reaction Duel**, **Connect Four**, **Snake**, **Memory**, **Gomoku**, **Reversi**, **2048**, **Breakout** and **Minesweeper**. Board and action games support local, bot and LAN modes; solo games (2048, Breakout, Minesweeper) keep their own best scores and difficulties.
+
+- **Gomoku** — 15×15 board, five in a row, with a threat-scoring bot and LAN play.
+- **Reversi** — classic Othello rules, highlighted legal moves and an alpha-beta bot.
+- **2048** — sliding tile puzzle with merge animations and a persistent best score.
+- **Breakout** — mouse-controlled paddle, six brick rows, three lives, particle effects.
+- **Minesweeper** — three board sizes, safe first click, flagging and a timer.
 
 ## Networking
 
