@@ -14,11 +14,8 @@ pygame.init()
 from core.engine import Engine  # noqa: E402
 from core.network import SIOClient, SIOServer  # noqa: E402
 
-GOMOKU_PORT = 5574
-REVERSI_PORT = 5575
 
-
-def wait_until(predicate, timeout=15.0, interval=0.02):
+def wait_until(predicate, timeout=45.0, interval=0.05):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
@@ -141,19 +138,20 @@ class NewGameNetworkTest(unittest.TestCase):
     def setUpClass(cls):
         cls.engine = Engine()
 
-    def _endpoints(self, port):
-        server = SIOServer(port=port)
+    def _endpoints(self):
+        server = SIOServer(port=0)
         server.start()
+        self.assertIsNone(server.error, "could not start the test server")
         client = SIOClient()
-        client.connect("127.0.0.1", port)
+        client.connect("127.0.0.1", server.port)
         self.assertTrue(wait_until(lambda: server.connected and client.connected),
-                        "endpoints did not connect")
+                        f"endpoints did not connect (client error: {client.error})")
         self.addCleanup(server.stop)
         self.addCleanup(client.disconnect)
         return server, client
 
     @staticmethod
-    def _pump(host, guest, predicate, timeout=15):
+    def _pump(host, guest, predicate, timeout=45):
         deadline = time.time() + timeout
         while time.time() < deadline:
             host.update(0.03)
@@ -166,7 +164,7 @@ class NewGameNetworkTest(unittest.TestCase):
     def test_gomoku_moves_sync_both_ways(self):
         from games.gomoku.game import GomokuGame
 
-        server, client = self._endpoints(GOMOKU_PORT)
+        server, client = self._endpoints()
         host = GomokuGame(self.engine, mode="network", network_role="host",
                           server=server)
         guest = GomokuGame(self.engine, mode="network", network_role="client",
@@ -196,7 +194,7 @@ class NewGameNetworkTest(unittest.TestCase):
         from games.reversi.game import ReversiGame
         from games.reversi.bot import valid_moves
 
-        server, client = self._endpoints(REVERSI_PORT)
+        server, client = self._endpoints()
         host = ReversiGame(self.engine, mode="network", network_role="host",
                            server=server)
         guest = ReversiGame(self.engine, mode="network", network_role="client",

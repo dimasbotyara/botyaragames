@@ -131,6 +131,9 @@ class SIOServer:
 
             app = socketio.WSGIApp(self._sio)
             self._httpd = make_server("0.0.0.0", self.port, app, threaded=True)
+            # Port 0 asks the OS for a free port; expose the real one so
+            # callers (and tests) can connect to it.
+            self.port = self._httpd.server_port or self.port
         except Exception as e:
             self.error = str(e)
             self.running = False
@@ -332,6 +335,10 @@ class SIOClient:
     PING_INTERVAL = 2.0
     MAX_RECONNECT_ATTEMPTS = 5
     RECONNECT_DELAY = 2.0
+    # A transient handshake failure (loaded machine, slow DNS) should not
+    # immediately surface as "connection failed": retry a few times first.
+    INITIAL_CONNECT_ATTEMPTS = 3
+    INITIAL_RETRY_DELAY = 0.5
 
     def __init__(self):
         self.connected = False
@@ -401,7 +408,19 @@ class SIOClient:
         self._session_end.set()
 
     def _main_thread(self):
-        if not self._open_session(timeout=5):
+        connected = False
+        for attempt in range(self.INITIAL_CONNECT_ATTEMPTS):
+            if not self.running:
+                return
+            if self._open_session(timeout=5):
+                connected = True
+                break
+            if attempt + 1 < self.INITIAL_CONNECT_ATTEMPTS:
+                pause = self.INITIAL_RETRY_DELAY * (attempt + 1)
+                deadline = time.time() + pause
+                while self.running and time.time() < deadline:
+                    time.sleep(0.05)
+        if not connected:
             self.error = self.error or "connection failed"
             return
 
@@ -434,6 +453,7 @@ class SIOClient:
             sio.connect(self._url, wait_timeout=timeout)
             self.connected = True
             self._ever_connected = True
+            self.error = None
             self.last_ping_sent = time.time()
             return True
         except Exception as e:
@@ -629,8 +649,8 @@ class LANBroadcaster:
         while self.running:
             if self._socket:
                 try:
-                    self._socket.sendto(payload,
-                                       (self.broadcast_addr, self.broadcast_port))
+                    self._socket.sendto(
+                        payload, (self.broadcast_addr, self.broadcast_port))
                 except OSError:
                     pass  # No network right now; try again next tick
             time.sleep(self.INTERVAL)
@@ -664,6 +684,8 @@ class LANBrowser:
             self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._socket.settimeout(0.5)
             self._socket.bind(("", self.listen_port))
+            # Expose the actual port when 0 was requested.
+            self.listen_port = self._socket.getsockname()[1]
         except Exception:
             self._socket = None
             return
