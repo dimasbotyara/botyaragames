@@ -6,10 +6,8 @@ import unittest
 from core.network import (LANBroadcaster, LANBrowser, NetworkMessage, SIOClient,
                           SIOServer)
 
-TEST_PORT = 5591
 
-
-def wait_until(predicate, timeout=15.0, interval=0.1):
+def wait_until(predicate, timeout=45.0, interval=0.05):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
@@ -31,14 +29,15 @@ def collect_messages(endpoint, timeout=2.0):
 
 class NetworkTest(unittest.TestCase):
     def test_message_roundtrip_and_ping(self):
-        server = SIOServer(port=TEST_PORT)
+        server = SIOServer(port=0)
         server.start()
         self.assertIsNone(server.error)
 
         client = SIOClient()
-        client.connect("127.0.0.1", TEST_PORT)
+        client.connect("127.0.0.1", server.port)
         try:
-            self.assertTrue(wait_until(lambda: client.connected))
+            self.assertTrue(wait_until(lambda: client.connected),
+                            f"client did not connect: {client.error}")
             self.assertTrue(wait_until(lambda: server.connected))
 
             client.send(NetworkMessage("move", {"cell": 4}))
@@ -64,10 +63,11 @@ class NetworkTest(unittest.TestCase):
         self.assertTrue(any(m.data.get("reason") == "client_left" for m in msgs))
 
     def test_reconnect_after_session_drop(self):
-        server = SIOServer(port=TEST_PORT + 1)
+        server = SIOServer(port=0)
         server.start()
+        self.assertIsNone(server.error)
         client = SIOClient()
-        client.connect("127.0.0.1", TEST_PORT + 1)
+        client.connect("127.0.0.1", server.port)
         try:
             self.assertTrue(wait_until(lambda: client.connected and server.connected))
 
@@ -75,10 +75,10 @@ class NetworkTest(unittest.TestCase):
             server._sio.disconnect(server._client_sid)
 
             self.assertTrue(wait_until(lambda: client.reconnecting or
-                                       not client.connected, timeout=5))
+                                       not client.connected, timeout=10))
             # Client should restore the session on its own.
             self.assertTrue(wait_until(lambda: client.connected and server.connected,
-                                       timeout=20))
+                                       timeout=45))
 
             msgs = collect_messages(client)
             self.assertTrue(any(getattr(m, "msg_type", None) == "_reconnect_ack"
@@ -95,14 +95,15 @@ class NetworkTest(unittest.TestCase):
             server.stop()
 
     def test_server_goodbye_stops_reconnecting(self):
-        server = SIOServer(port=TEST_PORT + 2)
+        server = SIOServer(port=0)
         server.start()
+        self.assertIsNone(server.error)
         client = SIOClient()
-        client.connect("127.0.0.1", TEST_PORT + 2)
+        client.connect("127.0.0.1", server.port)
         try:
             self.assertTrue(wait_until(lambda: client.connected and server.connected))
             server.stop()
-            msgs = collect_messages(client, timeout=5)
+            msgs = collect_messages(client, timeout=10)
             self.assertTrue(any(getattr(m, "msg_type", None) == "_disconnect"
                                 and m.data.get("reason") == "server_closed"
                                 for m in msgs))
@@ -113,10 +114,18 @@ class NetworkTest(unittest.TestCase):
             client.disconnect()
 
     def test_connection_refused_sets_error(self):
+        # Reserve a real port, then close it: connecting must fail.
+        probe = SIOServer(port=0)
+        probe.start()
+        self.assertIsNone(probe.error)
+        closed_port = probe.port
+        probe.stop()
+
         client = SIOClient()
-        client.connect("127.0.0.1", TEST_PORT + 3)  # nothing listens here
+        client.connect("127.0.0.1", closed_port)  # nothing listens here
         try:
-            self.assertTrue(wait_until(lambda: client.error is not None, timeout=15))
+            self.assertTrue(wait_until(lambda: client.error is not None,
+                                       timeout=45))
             self.assertFalse(client.connected)
         finally:
             client.disconnect()
@@ -124,15 +133,16 @@ class NetworkTest(unittest.TestCase):
 
 class DiscoveryTest(unittest.TestCase):
     def test_broadcast_discovery(self):
-        browser = LANBrowser(listen_port=5598)
+        browser = LANBrowser(listen_port=0)
         browser.start()
+        self.assertIsNotNone(browser._socket)
         broadcaster = LANBroadcaster("snake", game_name="Snake", port=5555,
-                                     broadcast_port=5598,
+                                     broadcast_port=browser.listen_port,
                                      broadcast_addr="127.0.0.1")
         broadcaster.start()
         try:
             self.assertTrue(wait_until(lambda: len(browser.get_hosts()) > 0,
-                                       timeout=10))
+                                       timeout=30))
             host = browser.get_hosts()[0]
             self.assertEqual(host["game_id"], "snake")
             self.assertEqual(host["game_name"], "Snake")

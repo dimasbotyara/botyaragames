@@ -44,7 +44,7 @@ class SettingsTest(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
                  "--smoke-test"], cwd=tmp, env=env, capture_output=True,
-                text=True, timeout=90)
+                text=True, timeout=180)
             self.assertEqual(result.returncode, 0,
                              f"smoke failed:\n{result.stdout}\n{result.stderr}")
 

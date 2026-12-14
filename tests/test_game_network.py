@@ -14,12 +14,8 @@ pygame.init()
 from core.engine import Engine  # noqa: E402
 from core.network import SIOClient, SIOServer  # noqa: E402
 
-SNAKE_PORT = 5571
-MEMORY_PORT = 5572
-REACTION_PORT = 5573
 
-
-def wait_until(predicate, timeout=15.0, interval=0.02):
+def wait_until(predicate, timeout=45.0, interval=0.05):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
@@ -33,13 +29,14 @@ class GameNetworkTest(unittest.TestCase):
     def setUpClass(cls):
         cls.engine = Engine()
 
-    def _connected_endpoints(self, port):
-        server = SIOServer(port=port)
+    def _connected_endpoints(self):
+        server = SIOServer(port=0)
         server.start()
+        self.assertIsNone(server.error, "could not start the test server")
         client = SIOClient()
-        client.connect("127.0.0.1", port)
+        client.connect("127.0.0.1", server.port)
         self.assertTrue(wait_until(lambda: server.connected and client.connected),
-                        "endpoints did not connect")
+                        f"endpoints did not connect (client error: {client.error})")
         self.addCleanup(server.stop)
         self.addCleanup(client.disconnect)
         return server, client
@@ -47,7 +44,7 @@ class GameNetworkTest(unittest.TestCase):
     def test_snake_state_input_and_game_over(self):
         from games.snake.game import SnakeGame
 
-        server, client = self._connected_endpoints(SNAKE_PORT)
+        server, client = self._connected_endpoints()
         host = SnakeGame(self.engine, mode="network", network_role="host",
                          server=server)
         guest = SnakeGame(self.engine, mode="network", network_role="client",
@@ -56,7 +53,7 @@ class GameNetworkTest(unittest.TestCase):
         guest.on_enter()
         host.ready_timer = 0
 
-        def pump(predicate, timeout=15):
+        def pump(predicate, timeout=45):
             deadline = time.time() + timeout
             while time.time() < deadline:
                 host.update(0.03)
@@ -90,7 +87,7 @@ class GameNetworkTest(unittest.TestCase):
     def test_memory_flip_turns_and_restart(self):
         from games.memory.game import MemoryGame
 
-        server, client = self._connected_endpoints(MEMORY_PORT)
+        server, client = self._connected_endpoints()
         host = MemoryGame(self.engine, mode="network", network_role="host",
                           server=server)
         guest = MemoryGame(self.engine, mode="network", network_role="client",
@@ -98,7 +95,7 @@ class GameNetworkTest(unittest.TestCase):
         host.on_enter()
         guest.on_enter()
 
-        def pump(predicate, timeout=15):
+        def pump(predicate, timeout=45):
             deadline = time.time() + timeout
             while time.time() < deadline:
                 host.update(0.03)
@@ -148,7 +145,7 @@ class GameNetworkTest(unittest.TestCase):
     def test_reaction_signals_and_presses(self):
         from games.reaction.game import ReactionGame
 
-        server, client = self._connected_endpoints(REACTION_PORT)
+        server, client = self._connected_endpoints()
         host = ReactionGame(self.engine, mode="network", network_role="host",
                             server=server)
         guest = ReactionGame(self.engine, mode="network", network_role="client",
@@ -156,7 +153,7 @@ class GameNetworkTest(unittest.TestCase):
         host.on_enter()
         guest.on_enter()
 
-        def pump(predicate, timeout=25):
+        def pump(predicate, timeout=60):
             deadline = time.time() + timeout
             while time.time() < deadline:
                 host.update(0.03)

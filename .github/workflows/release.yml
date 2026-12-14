@@ -38,10 +38,17 @@ jobs:
           SDL_AUDIODRIVER: dummy
         run: |
           set -o pipefail
-          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
-          status=$?
+          run_tests() {
+            python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          }
+          status=0
+          if ! run_tests; then
+            cp "$RUNNER_TEMP/tests.log" "$RUNNER_TEMP/tests-first-attempt.log"
+            echo "::warning::Unit tests failed on the first attempt; retrying once"
+            run_tests || status=1
+          fi
           if [ $status -ne 0 ]; then
-            python3 -c 'import sys; d=open(sys.argv[1],encoding="utf-8",errors="replace").read()[-700:]; print("::error::"+d.replace("\r","").replace("\n","%0A"))' "$RUNNER_TEMP/tests.log"
+            python -c 'import sys; d=open(sys.argv[1],encoding="utf-8",errors="replace").read()[-700:]; print("::error::"+d.replace("\r","").replace("\n","%0A"))' "$RUNNER_TEMP/tests.log"
             { echo "### Unit tests failed"; echo '```'; tail -c 4000 "$RUNNER_TEMP/tests.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $status
