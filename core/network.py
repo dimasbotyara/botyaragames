@@ -7,6 +7,7 @@ auto-discovery of hosted games.
 
 import json
 import logging
+import math
 import socket
 import threading
 import time
@@ -26,10 +27,12 @@ DEFAULT_PORT = 5555
 DISCOVERY_PORT = 5556
 DISCOVERY_APP = "botyaragames"
 
-# Engine.IO liveness: a dead peer is detected within ~15s and the
-# reconnection machinery kicks in.
-EIO_PING_INTERVAL = 5
-EIO_PING_TIMEOUT = 10
+# Engine.IO liveness. Deliberately loose: on a slow or heavily loaded
+# machine a tight window produces "spurious" disconnects, and reacting to
+# those costs far more than noticing a dead peer 20s later. The peer is
+# still noticed within ~30s, before the app-level reconnect window closes.
+EIO_PING_INTERVAL = 10
+EIO_PING_TIMEOUT = 20
 
 
 def get_local_ip():
@@ -70,6 +73,27 @@ _INTERNAL_TYPES = {"_ping", "_pong", "_reconnect", "_reconnect_ack",
                    "_disconnect", "_reconnecting"}
 
 
+def _measure_rtt(stamp, fallback=None):
+    """Round-trip time in whole ms, or None when there is nothing to measure.
+
+    ``stamp`` is our own monotonic clock value that the peer echoed back, so
+    the subtraction never mixes two machines' clocks, and a late duplicate
+    ``_pong`` cannot pollute the number. A loopback trip can take well under
+    a millisecond, so the result is rounded and may legitimately be 0; code
+    that needs "a measurement happened" must use ``ping_count`` instead of
+    ``ping_ms > 0``.
+    """
+    sent_at = stamp if isinstance(stamp, (int, float)) else fallback
+    if not isinstance(sent_at, (int, float)) or not math.isfinite(sent_at):
+        return None
+    if not sent_at:
+        return None
+    elapsed = time.monotonic() - sent_at
+    if elapsed < 0:
+        return None  # clock went backwards; nothing sane to report
+    return int(round(elapsed * 1000))
+
+
 class SIOServer:
     """Socket.IO game server: one client slot, ping, reconnect window."""
 
@@ -91,8 +115,9 @@ class SIOServer:
 
         # Ping tracking
         self.last_ping_sent = 0
-        self.ping_ms = 0
-        self._ping_send_time = 0
+        self.ping_ms = 0            # last measured round-trip time, ms
+        self.ping_count = 0         # completed ping round trips
+        self._ping_send_time = 0.0  # monotonic timestamp of the ping in flight
 
         # Disconnect state
         self.disconnect_time = None
@@ -242,10 +267,14 @@ class SIOServer:
             return
 
         if msg.msg_type == "_ping":
-            self._emit(sid, NetworkMessage("_pong"))
+            self._emit(sid, NetworkMessage("_pong", {"t": msg.data.get("t")}))
             return
         elif msg.msg_type == "_pong":
-            self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
+            rtt = _measure_rtt(msg.data.get("t"), self._ping_send_time)
+            if rtt is not None:
+                self.ping_ms = rtt
+                self.ping_count += 1
+                self._ping_send_time = 0.0
             return
         elif msg.msg_type == "_disconnect":
             # Graceful goodbye from the client: no reconnect expected.
@@ -269,13 +298,7 @@ class SIOServer:
     def _ping_loop(self):
         while self.running:
             time.sleep(self.PING_INTERVAL)
-            if self.running and self.connected and self._client_sid:
-                try:
-                    self._ping_send_time = time.time()
-                    self.last_ping_sent = self._ping_send_time
-                    self._emit(self._client_sid, NetworkMessage("_ping"))
-                except Exception:
-                    pass
+            self.ping()
 
     def _reconnect_window_loop(self):
         """Declare the game over if the peer does not return in time."""
@@ -303,6 +326,19 @@ class SIOServer:
                 self._emit(self._client_sid, msg)
             except Exception:
                 self.connected = False
+
+    def ping(self):
+        """Send an app-level ping now; the background loop does this too."""
+        if not (self.running and self.connected and self._client_sid):
+            return False
+        try:
+            self._ping_send_time = time.monotonic()
+            self.last_ping_sent = time.time()
+            self._emit(self._client_sid,
+                       NetworkMessage("_ping", {"t": self._ping_send_time}))
+        except Exception:
+            return False
+        return True
 
     def get_messages(self):
         """Get and clear message queue (including disconnect notifications)."""
@@ -353,7 +389,8 @@ class SIOClient:
         # Ping
         self.last_ping_sent = 0
         self.ping_ms = 0
-        self._ping_send_time = 0
+        self.ping_count = 0
+        self._ping_send_time = 0.0
 
         # Reconnect state
         self.reconnecting = False
@@ -545,12 +582,16 @@ class SIOClient:
 
         if msg.msg_type == "_ping":
             try:
-                self._emit(NetworkMessage("_pong"))
+                self._emit(NetworkMessage("_pong", {"t": msg.data.get("t")}))
             except Exception:
                 pass
             return
         elif msg.msg_type == "_pong":
-            self.ping_ms = int((time.time() - self._ping_send_time) * 1000)
+            rtt = _measure_rtt(msg.data.get("t"), self._ping_send_time)
+            if rtt is not None:
+                self.ping_ms = rtt
+                self.ping_count += 1
+                self._ping_send_time = 0.0
             return
         elif msg.msg_type == "_disconnect":
             reason = msg.data.get("reason", "unknown")
@@ -578,15 +619,12 @@ class SIOClient:
     # === Background loops ===
 
     def _ping_loop(self):
+        # Measure once right after connect so the UI shows latency early,
+        # then keep refreshing it on the normal interval.
+        time.sleep(0.25)
         while self.running:
+            self.ping()
             time.sleep(self.PING_INTERVAL)
-            if self.running and self.connected:
-                try:
-                    self._ping_send_time = time.time()
-                    self.last_ping_sent = self._ping_send_time
-                    self._emit(NetworkMessage("_ping"))
-                except Exception:
-                    pass
 
     # === API used by lobby and games ===
 
@@ -600,6 +638,18 @@ class SIOClient:
                 self._emit(msg)
             except Exception:
                 self.connected = False
+
+    def ping(self):
+        """Send an app-level ping now; the background loop does this too."""
+        if not (self.running and self.connected) or self._sio is None:
+            return False
+        try:
+            self._ping_send_time = time.monotonic()
+            self.last_ping_sent = time.time()
+            self._emit(NetworkMessage("_ping", {"t": self._ping_send_time}))
+        except Exception:
+            return False
+        return True
 
     def get_messages(self):
         with self._lock:
