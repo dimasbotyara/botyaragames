@@ -4,7 +4,7 @@ import time
 import unittest
 
 from core.network import (LANBroadcaster, LANBrowser, NetworkMessage, SIOClient,
-                          SIOServer)
+                          SIOServer, _measure_rtt)
 
 
 def wait_until(predicate, timeout=45.0, interval=0.05):
@@ -16,6 +16,22 @@ def wait_until(predicate, timeout=45.0, interval=0.05):
     return predicate()
 
 
+def wait_for_ping(endpoint, timeout=30.0):
+    """Wait until the endpoint completes at least one ping round trip.
+
+    The background loop pings on its own; nudging it here keeps the test
+    honest about *measuring* latency without depending on the exact
+    cadence or on a session blip happening to land between two pings.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if endpoint.ping_count > 0:
+            return True
+        endpoint.ping()
+        time.sleep(0.1)
+    return endpoint.ping_count > 0
+
+
 def collect_messages(endpoint, timeout=2.0):
     """Drain messages from an endpoint for a short window."""
     collected = []
@@ -25,6 +41,24 @@ def collect_messages(endpoint, timeout=2.0):
         time.sleep(0.05)
     collected.extend(endpoint.get_messages())
     return collected
+
+
+class PingMeasurementTest(unittest.TestCase):
+    """Guard the arithmetic behind ``ping_ms``/``ping_count``."""
+
+    def test_sub_millisecond_round_trip_counts_as_measured(self):
+        # A loopback round trip can be far under 1 ms and rounds to 0; that
+        # must still be a valid measurement, which is why the counter exists.
+        self.assertLessEqual(_measure_rtt(time.monotonic()), 2)
+        self.assertIsNone(_measure_rtt(None))
+        self.assertGreaterEqual(_measure_rtt(None, time.monotonic() - 0.25), 200)
+
+    def test_bogus_echo_timestamp_is_ignored(self):
+        # A peer echoing garbage (or a duplicate pong with no ping in
+        # flight) must not produce a wild ping value.
+        self.assertIsNone(_measure_rtt("oops"))
+        self.assertIsNone(_measure_rtt(float("nan")))
+        self.assertIsNone(_measure_rtt(time.monotonic() + 60))
 
 
 class NetworkTest(unittest.TestCase):
@@ -50,9 +84,20 @@ class NetworkTest(unittest.TestCase):
             self.assertTrue(any(m.msg_type == "state" and m.data["score"] == 2
                                 for m in msgs if isinstance(m, NetworkMessage)))
 
-            # App-level ping measures RTT on both sides.
-            self.assertTrue(wait_until(lambda: client.ping_ms > 0))
-            self.assertTrue(wait_until(lambda: server.ping_ms > 0))
+            # App-level ping measures RTT on both sides. The completed
+            # round trip is what matters, not the rounded millisecond value:
+            # on loopback a round trip can legitimately measure 0 ms.
+            self.assertTrue(
+                wait_for_ping(client),
+                f"client never measured an RTT: connected={client.connected}"
+                f" reconnecting={client.reconnecting}"
+                f" error={client.error}")
+            self.assertTrue(
+                wait_for_ping(server),
+                f"server never measured an RTT: connected={server.connected}"
+                f" client_error={client.error}")
+            self.assertGreaterEqual(client.ping_ms, 0)
+            self.assertGreaterEqual(server.ping_ms, 0)
         finally:
             client.disconnect()
             server.stop()
