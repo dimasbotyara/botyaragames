@@ -96,6 +96,8 @@ class RulesTest(unittest.TestCase):
         game._move("left")
         self.assertEqual(game.grid, before)
         self.assertFalse(game._has_moves())  # full board, no equal neighbours
+        game.update(1 / 60)
+        game.draw(self.engine.screen)
 
     def test_minesweeper_first_click_and_win(self):
         from games.minesweeper.game import MinesweeperGame
@@ -115,6 +117,8 @@ class RulesTest(unittest.TestCase):
                     game._reveal(row, col)
         self.assertTrue(game.game_over)
         self.assertTrue(game.won)
+        game.update(1 / 60)
+        game.draw(self.engine.screen)
 
     def test_breakout_clearing_bricks_wins(self):
         from games.breakout.game import BreakoutGame
@@ -128,6 +132,8 @@ class RulesTest(unittest.TestCase):
             brick["alive"] = False
         game._hit_brick(game.bricks[-1])
         self.assertEqual(game.state, "won")
+        game.update(1 / 60)
+        game.draw(self.engine.screen)
 
 
 class NewGameNetworkTest(unittest.TestCase):
