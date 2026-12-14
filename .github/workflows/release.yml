@@ -44,7 +44,7 @@ jobs:
           status=0
           if ! run_tests; then
             cp "$RUNNER_TEMP/tests.log" "$RUNNER_TEMP/tests-first-attempt.log"
-            echo "::warning::Unit tests failed on the first attempt; retrying once"
+            python -c 'import sys; d=open(sys.argv[1],encoding="utf-8",errors="replace").read()[-500:]; print("::warning::First unit test attempt failed; retrying. Tail: "+d.replace("\r","").replace("\n","%0A"))' "$RUNNER_TEMP/tests-first-attempt.log"
             run_tests || status=1
           fi
           if [ $status -ne 0 ]; then
